@@ -50,6 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--engine", choices=("auto", "paddle", "transformers"), default="auto", help="Use PaddleOCR default engine for speed unless transformers is explicitly required")
     parser.add_argument("--device", default="auto", help="auto, cpu, gpu, gpu:0, xpu, dcu, etc. auto lets PaddleOCR prefer GPU and fall back to CPU")
     parser.add_argument("--threads", type=positive_int, default=0, help="CPU threads. Default: all logical CPUs")
+    parser.add_argument("--enable-hpi", action="store_true", help="Enable PaddleOCR high-performance inference mode")
+    parser.add_argument("--disable-mkldnn", action="store_true", help="Disable MKL-DNN CPU acceleration; enabled by default")
+    parser.add_argument("--mkldnn-cache-capacity", type=positive_int, default=32, help="MKL-DNN cache capacity for CPU inference. Default: 32")
     parser.add_argument("--batch-size", type=positive_int, default=0, help="Prediction batch size. Default: GPU=8, CPU=min(4,pages)")
     parser.add_argument("--dpi", type=positive_int, default=150, help="PDF render DPI. Lower is faster; 150 is a good speed/quality default")
     parser.add_argument("--cache-dir", default=None, help="Paddle cache directory. Default: ./paddle_cache, or C:/Temp/.paddle on Windows")
@@ -155,6 +158,10 @@ def create_pipeline(args: argparse.Namespace, cfg: RuntimeConfig) -> Any:
         "use_doc_orientation_classify": bool(args.doc_preprocess),
         "use_doc_unwarping": bool(args.doc_preprocess),
         "use_layout_detection": not bool(args.no_layout),
+        "enable_hpi": bool(args.enable_hpi),
+        "enable_mkldnn": not bool(args.disable_mkldnn),
+        "mkldnn_cache_capacity": args.mkldnn_cache_capacity,
+        "cpu_threads": cfg.cpu_threads,
     }
     if cfg.device is not None:
         kwargs["device"] = cfg.device
@@ -213,7 +220,12 @@ def main() -> int:
 
     cfg = tune_environment(args)
     configure_cv2_threads(cfg.cpu_threads)
-    print(f"Runtime: threads={cfg.cpu_threads}, device={cfg.device or 'auto'}, engine={cfg.engine or 'paddle-default'}, batch={cfg.batch_size}, cache={cfg.cache_dir}")
+    print(
+        f"Runtime: threads={cfg.cpu_threads}, device={cfg.device or 'auto'}, "
+        f"engine={cfg.engine or 'paddle-default'}, batch={cfg.batch_size}, "
+        f"hpi={args.enable_hpi}, mkldnn={not args.disable_mkldnn}, "
+        f"mkldnn_cache={args.mkldnn_cache_capacity}, cache={cfg.cache_dir}"
+    )
 
     t0 = time.perf_counter()
     images = load_inputs(input_path, cfg.dpi)
