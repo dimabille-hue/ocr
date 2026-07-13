@@ -50,7 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pipeline-version", default="v1.6", help="PaddleOCR-VL pipeline version")
     parser.add_argument("--engine", choices=("auto", "paddle", "paddle_static", "paddle_dynamic", "transformers"), default="auto", help="Use PaddleOCR default engine for speed unless transformers is explicitly required")
     parser.add_argument("--device", default="auto", help="auto, cpu, gpu, gpu:0, xpu, dcu, etc. auto lets PaddleOCR prefer GPU and fall back to CPU")
-    parser.add_argument("--threads", type=positive_int, default=0, help="CPU threads. Default: all logical CPUs")
+    parser.add_argument("--threads", type=positive_int, default=0, help="PaddleOCR CPU inference threads. Default: all logical CPUs")
+    parser.add_argument("--omp-threads", type=positive_int, default=1, help="OpenMP/BLAS threads. Default: 1 to avoid Paddle data-parallel oversubscription")
     parser.add_argument("--enable-hpi", action="store_true", help="Enable PaddleOCR high-performance inference mode")
     parser.add_argument("--disable-mkldnn", action="store_true", help="Disable MKL-DNN CPU acceleration; enabled by default")
     parser.add_argument("--mkldnn-cache-capacity", type=positive_int, default=32, help="MKL-DNN cache capacity for CPU inference. Default: 32")
@@ -107,13 +108,21 @@ def tune_environment(args: argparse.Namespace) -> RuntimeConfig:
 
     os.environ["PADDLE_HOME"] = str(paddle_home)
     os.environ["PADDLE_PDX_HOME"] = str(paddlex_home)
+    if platform.system().lower() == "windows" and args.cache_dir is None:
+        # PaddleX versions used by PaddleOCR-VL may still resolve official_models
+        # under Path.home() instead of PADDLE_PDX_HOME. Point home-related
+        # variables at C:/Temp before importing paddleocr to avoid Cyrillic paths.
+        os.environ["HOME"] = "C:/Temp"
+        os.environ["USERPROFILE"] = "C:/Temp"
+        os.environ["HOMEDRIVE"] = "C:"
+        os.environ["HOMEPATH"] = "/Temp"
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     os.environ.setdefault("PADDLE_DISABLE_WARNINGS", "1")
     os.environ["CPU_NUM_THREADS"] = str(cpu_threads)
-    os.environ["OMP_NUM_THREADS"] = str(cpu_threads)
-    os.environ.setdefault("MKL_NUM_THREADS", str(cpu_threads))
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(cpu_threads))
-    os.environ.setdefault("NUMEXPR_NUM_THREADS", str(cpu_threads))
+    os.environ["OMP_NUM_THREADS"] = str(args.omp_threads)
+    os.environ.setdefault("MKL_NUM_THREADS", str(args.omp_threads))
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(args.omp_threads))
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", str(args.omp_threads))
     os.environ.setdefault("FLAGS_allocator_strategy", "auto_growth")
 
     device = None if args.device == "auto" else args.device
@@ -239,7 +248,7 @@ def main() -> int:
     cfg = tune_environment(args)
     configure_cv2_threads(cfg.cpu_threads)
     print(
-        f"Runtime: threads={cfg.cpu_threads}, device={cfg.device or 'auto'}, "
+        f"Runtime: threads={cfg.cpu_threads}, omp_threads={args.omp_threads}, device={cfg.device or 'auto'}, "
         f"engine={cfg.engine or 'paddle-default'}, batch={cfg.batch_size}, "
         f"hpi={args.enable_hpi}, mkldnn={not args.disable_mkldnn}, "
         f"mkldnn_cache={args.mkldnn_cache_capacity}, use_queues={args.use_queues}, "
