@@ -1,157 +1,250 @@
-import os
+#!/usr/bin/env python3
+"""Fast local PaddleOCR-VL 1.6 console runner.
+
+The script tunes CPU/OpenMP/Paddle environment variables before importing heavy
+native libraries, detects the best local inference device, renders PDF pages to
+NumPy arrays, runs PaddleOCR-VL, and writes compact JSON + Markdown outputs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
 import json
-import time
 import multiprocessing
+import os
+import platform
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Iterable
 
-# ЖЕЛЕЗНЫЕ ИМПОРТЫ ДЛЯ ИСКЛЮЧЕНИЯ NAMEERROR
-import cv2
-import numpy as np
-
-# Фиксируем абсолютный старт выполнения всей задачи
-global_start_time = time.time()
-
-# --- ШАГ 0: АГРЕССИВНОЕ АППАРАТНОЕ УСКОРЕНИЕ CPU И ПУТИ КЭША ---
-os.environ["PADDLE_HOME"] = "C:\\Temp\\.paddle"
-os.environ["PADDLE_PDX_HOME"] = "C:\\Temp\\.paddlex"
-os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
-os.environ["PADDLE_DISABLE_WARNINGS"] = "1"
-
-# Вычисляем максимальное число потоков процессора для OpenMP
-cpu_cores = max(1, multiprocessing.cpu_count())
-os.environ["CPU_NUM_THREADS"] = str(cpu_cores)
-os.environ["OMP_NUM_THREADS"] = str(cpu_cores)
-os.environ["FLAGS_allocator_strategy"] = "naive_best_fit"
-
-# Патч кириллицы профиля Windows
-from pathlib import Path as LocalPath
-
-os.path.expanduser = lambda path: "C:\\Temp" if path == "~" else path
-LocalPath.home = lambda: LocalPath("C:\\Temp")
-
-print(f"=== ШАГ 1: Инициализация нативного ИИ-процессора PaddleOCR-VL ===")
-from paddleocr import PaddleOCRVL
-
-# Запускаем официальный пайплайн на движке transformers
-pipeline = PaddleOCRVL(engine="transformers", pipeline_version="v1.6")
-print("ИИ-пайплайн и С++ процессор изображений успешно прогреты!")
-
-print("\n=== ШАГ 2: Подготовка многостраничного PDF в оперативной памяти (NumPy) ===")
-input_file = "test.pdf"  # Наш целевой файл в корне проекта
-
-if not os.path.exists(input_file):
-    print(f"ОШИБКА: Файл {input_file} не найден в корне проекта! Положите туда ваш PDF.")
-    exit()
-
-images_in_ram = []
-
-if input_file.lower().endswith(".pdf"):
-    import fitz  # PyMuPDF
-
-    pdf_doc = fitz.open(input_file)
-    total_pages = pdf_doc.page_count
-    print(f"Файл опознан как PDF. Всего страниц: {total_pages}")
-    print("Рендеринг страниц напрямую в массивы NumPy (RAM)...")
-
-    start_prep = time.time()
-    for page_idx in range(total_pages):
-        page = pdf_doc.load_page(page_idx)
-        pix = page.get_pixmap(dpi=150)
-
-        # Превращаем байты PyMuPDF напрямую в NumPy ndarray в памяти
-        img_np = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
-
-        # Переводим в стандартный BGR формат
-        if pix.n == 3:
-            img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
-        elif pix.n == 1:
-            img_np = cv2.cvtColor(img_np, cv2.COLOR_GRAY2BGR)
-
-        images_in_ram.append(img_np)
-    print(f"Все страницы отрендерены в ОЗУ за {time.time() - start_prep:.2f} sec.")
-else:
-    img_np = cv2.imread(input_file)
-    if img_np is None:
-        print(f"ОШИБКА: Не удалось прочитать изображение {input_file}")
-        exit()
-    images_in_ram.append(img_np)
-    total_pages = 1
-
-print("\n=== ШАГ 3: Запуск сквозного инференса через C++ ImageProcessor ===")
-print(f"Отправляем массив из {len(images_in_ram)} страниц в конвейер...")
-print("Внимание! Процессор загрузится на 100% по OpenMP. Пожалуйста, подождите...")
-
-start_inference_time = time.time()
-
-# Монолитный параллельный вызов на весь массив документов из ОЗУ [0_1.1]
-output = pipeline.predict(images_in_ram, batch_size=min(8, len(images_in_ram)), layout=True)
-
-total_inference_time = time.time() - start_inference_time
-print(f"\n[УСПЕХ]: ИИ-инференс всего документа завершен за {total_inference_time:.2f} сек.!")
-print(f"Средняя скорость: {total_inference_time / total_pages:.2f} сек. на одну страницу.")
-
-print("\n=== ШАГ 4: Сборка результатов с фильтрацией тяжелых объектов ===")
-export_layout_data = {}
-final_markdown_text = ""
-
-# ОФИЦИАЛЬНЫЙ ЧЕРНЫЙ СПИСОК: Исключаем тяжелую графику, формулы, печати и колонтитулы
 DISCARD_CLASSES = {"figure", "equation", "seal", "sign", "header", "footer", "page_number", "footnote"}
+IMAGE_SUFFIXES = {".bmp", ".dib", ".jpeg", ".jpg", ".jpe", ".jp2", ".png", ".webp", ".pbm", ".pgm", ".ppm", ".pxm", ".pnm", ".tif", ".tiff"}
 
-for idx, res in enumerate(output):
-    print(f"Обработка результатов страницы {idx + 1}...")
-    page_key = f"page_{idx + 1}"
-    export_layout_data[page_key] = []
 
-    # 1. Извлекаем ИИ-координаты разметки макета с фильтрацией объектов [0_1.2]
-    if hasattr(res, 'json') and isinstance(res.json, dict):
-        res_data = res.json.get('res', {})
-        layout_res = res_data.get('layout_det_res', {})
-        boxes = layout_res.get('boxes', [])
+@dataclass(frozen=True)
+class RuntimeConfig:
+    cpu_threads: int
+    device: str | None
+    engine: str | None
+    batch_size: int
+    dpi: int
+    cache_dir: Path
 
-        for box_info in boxes:
-            label = box_info.get('label', '').lower()
 
-            # ФИЛЬТРАЦИЯ: Если объект в черном списке — полностью игнорируем его
-            if label in DISCARD_CLASSES:
-                print(f"  -> Страница {idx + 1}: Исключен тяжелый объект [{label}]")
-                continue
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("value must be a positive integer")
+    return parsed
 
-            if 'coordinate' in box_info:
-                # Добавляем только полезные блоки (текст, таблицы, списки) [0_1.2]
-                export_layout_data[page_key].append(box_info['coordinate'])
-    else:
-        print(f"  -> Страница {idx + 1}: Данные разметки макета пустые")
 
-    # 2. Извлекаем сгенерированный текст (HTML-таблицы или Markdown) [0_1.1]
-    final_markdown_text += f"\n\n<!-- START OF PAGE {idx + 1} -->\n"
-    if hasattr(res, 'html') and res.html:
-        raw_html = str(res.html.get('html', res.html) if isinstance(res.html, dict) else res.html)
-        final_markdown_text += raw_html
-    elif hasattr(res, 'markdown') and isinstance(res.markdown, dict):
-        final_markdown_text += res.markdown.get('markdown_texts', '')
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Fast local PaddleOCR-VL 1.6 document recognition")
+    parser.add_argument("input", nargs="?", default=None, help="PDF or image path. Defaults to test.pdf, or the only PDF in the directory.")
+    parser.add_argument("--output-dir", default="output_results", help="Directory for recognized_layout.json and recognized_text.md")
+    parser.add_argument("--pipeline-version", default="v1.6", help="PaddleOCR-VL pipeline version")
+    parser.add_argument("--engine", choices=("auto", "paddle", "transformers"), default="auto", help="Use PaddleOCR default engine for speed unless transformers is explicitly required")
+    parser.add_argument("--device", default="auto", help="auto, cpu, gpu, gpu:0, xpu, dcu, etc. auto lets PaddleOCR prefer GPU and fall back to CPU")
+    parser.add_argument("--threads", type=positive_int, default=0, help="CPU threads. Default: all logical CPUs")
+    parser.add_argument("--batch-size", type=positive_int, default=0, help="Prediction batch size. Default: GPU=8, CPU=min(4,pages)")
+    parser.add_argument("--dpi", type=positive_int, default=150, help="PDF render DPI. Lower is faster; 150 is a good speed/quality default")
+    parser.add_argument("--cache-dir", default=None, help="Paddle cache directory. Default: ./paddle_cache, or C:/Temp/.paddle on Windows")
+    parser.add_argument("--no-layout", action="store_true", help="Disable layout detection when only raw recognition is needed")
+    parser.add_argument("--doc-preprocess", action="store_true", help="Enable orientation classification and unwarping; slower but may help poor scans")
+    parser.add_argument("--vl-rec-backend", default=None, help="Optional accelerated VLM server backend, e.g. vllm-server")
+    parser.add_argument("--vl-rec-server-url", default=None, help="Optional accelerated VLM server URL, e.g. http://localhost:8118/v1")
+    parser.add_argument("--vl-rec-max-concurrency", type=positive_int, default=0, help="Concurrent VLM server requests when --vl-rec-backend is used")
+    return parser
 
-print("\n=== ШАГ 5: Проверка директории и запись результатов в файлы ===")
-output_dir = "output_results"
-if not os.path.exists(output_dir):
-    os.makedirs(output_dir)
-    print(f"Создана директория для сохранения результатов: {output_dir}")
 
-json_out_file = os.path.join(output_dir, "recognized_layout.json")
-md_out_file = os.path.join(output_dir, "recognized_text.md")
+def default_input_path() -> Path:
+    test_pdf = Path("test.pdf")
+    if test_pdf.exists():
+        return test_pdf
+    pdfs = sorted(Path.cwd().glob("*.pdf"))
+    if len(pdfs) == 1:
+        return pdfs[0]
+    return test_pdf
 
-# Безопасное сохранение файлов без ломающихся регулярных выражений
-with open(json_out_file, "w", encoding="utf-8") as f_json:
-    json.dump(export_layout_data, f_json, indent=4, ensure_ascii=False)
 
-with open(md_out_file, "w", encoding="utf-8") as f_md:
-    f_md.write(final_markdown_text.strip())
+def detect_nvidia_gpu() -> bool:
+    if shutil.which("nvidia-smi") is None:
+        return False
+    result = subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return result.returncode == 0
 
-print(f"✔ Структура блоков записана в: {os.path.abspath(json_out_file)}")
-print(f"✔ Текст и таблицы записаны в: {os.path.abspath(md_out_file)}")
 
-# Расчитываем и выводим итоговый хронометраж всей программы
-global_elapsed_time = time.time() - global_start_time
-print("\n" + "=" * 60)
-print(f"⏱️ ВРЕМЯ ВЫПОЛНЕНИЯ ВСЕЙ ЗАДАЧИ: {global_elapsed_time:.2f} сек.")
-print("=" * 60)
-print("\n=== Консольный конвейер успешно завершен! ===")
+def choose_cache_dir(raw: str | None) -> Path:
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if platform.system().lower() == "windows":
+        return Path("C:/Temp/.paddle")
+    return (Path.cwd() / "paddle_cache").resolve()
+
+
+def tune_environment(args: argparse.Namespace) -> RuntimeConfig:
+    cpu_threads = args.threads or max(1, multiprocessing.cpu_count())
+    cache_dir = choose_cache_dir(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    os.environ.setdefault("PADDLE_HOME", str(cache_dir))
+    os.environ.setdefault("PADDLE_PDX_HOME", str(cache_dir / "paddlex"))
+    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+    os.environ.setdefault("PADDLE_DISABLE_WARNINGS", "1")
+    os.environ["CPU_NUM_THREADS"] = str(cpu_threads)
+    os.environ["OMP_NUM_THREADS"] = str(cpu_threads)
+    os.environ.setdefault("MKL_NUM_THREADS", str(cpu_threads))
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(cpu_threads))
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", str(cpu_threads))
+    os.environ.setdefault("FLAGS_allocator_strategy", "auto_growth")
+
+    device = None if args.device == "auto" else args.device
+    gpu_available = detect_nvidia_gpu()
+    engine = None if args.engine in ("auto", "paddle") else args.engine
+    default_batch = 8 if gpu_available or (device and device.startswith("gpu")) else 4
+    batch_size = args.batch_size or default_batch
+    return RuntimeConfig(cpu_threads=cpu_threads, device=device, engine=engine, batch_size=batch_size, dpi=args.dpi, cache_dir=cache_dir)
+
+
+def configure_cv2_threads(cpu_threads: int) -> None:
+    import cv2
+
+    cv2.setNumThreads(cpu_threads)
+    cv2.ocl.setUseOpenCL(True)
+
+
+def load_inputs(input_path: Path, dpi: int) -> list[Any]:
+    import cv2
+    import numpy as np
+
+    if input_path.suffix.lower() == ".pdf":
+        if importlib.util.find_spec("fitz") is None:
+            raise RuntimeError("PyMuPDF is required for PDF input: python -m pip install pymupdf")
+        import fitz
+
+        images: list[Any] = []
+        with fitz.open(input_path) as pdf_doc:
+            print(f"PDF detected: {pdf_doc.page_count} page(s); rendering at {dpi} DPI...")
+            for page_idx in range(pdf_doc.page_count):
+                pix = pdf_doc.load_page(page_idx).get_pixmap(dpi=dpi, alpha=False)
+                img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+                if pix.n == 3:
+                    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+                elif pix.n == 1:
+                    img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                images.append(img)
+        return images
+
+    if input_path.suffix.lower() not in IMAGE_SUFFIXES:
+        raise ValueError(f"Unsupported input type: {input_path.suffix}")
+    img = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"Failed to read image: {input_path}")
+    return [img]
+
+
+def create_pipeline(args: argparse.Namespace, cfg: RuntimeConfig) -> Any:
+    from paddleocr import PaddleOCRVL
+
+    kwargs: dict[str, Any] = {
+        "pipeline_version": args.pipeline_version,
+        "use_doc_orientation_classify": bool(args.doc_preprocess),
+        "use_doc_unwarping": bool(args.doc_preprocess),
+        "use_layout_detection": not bool(args.no_layout),
+    }
+    if cfg.device is not None:
+        kwargs["device"] = cfg.device
+    if cfg.engine is not None:
+        kwargs["engine"] = cfg.engine
+    if args.vl_rec_backend:
+        kwargs["vl_rec_backend"] = args.vl_rec_backend
+    if args.vl_rec_server_url:
+        kwargs["vl_rec_server_url"] = args.vl_rec_server_url
+    if args.vl_rec_max_concurrency:
+        kwargs["vl_rec_max_concurrency"] = args.vl_rec_max_concurrency
+    return PaddleOCRVL(**kwargs)
+
+
+def extract_result_json(res: Any) -> dict[str, Any]:
+    if hasattr(res, "json") and isinstance(res.json, dict):
+        return res.json.get("res", {})
+    if isinstance(res, dict):
+        return res.get("res", res)
+    return {}
+
+
+def extract_markdown(res: Any) -> str:
+    if hasattr(res, "markdown") and isinstance(res.markdown, dict):
+        return str(res.markdown.get("markdown_texts") or res.markdown.get("text") or "")
+    if hasattr(res, "html") and res.html:
+        html = res.html.get("html", res.html) if isinstance(res.html, dict) else res.html
+        return str(html)
+    return ""
+
+
+def collect_outputs(results: Iterable[Any]) -> tuple[dict[str, list[Any]], str]:
+    layout_data: dict[str, list[Any]] = {}
+    markdown_parts: list[str] = []
+    for idx, res in enumerate(results, start=1):
+        page_key = f"page_{idx}"
+        layout_data[page_key] = []
+        data = extract_result_json(res)
+        boxes = data.get("layout_det_res", {}).get("boxes", [])
+        for box in boxes:
+            label = str(box.get("label", "")).lower()
+            if label not in DISCARD_CLASSES and "coordinate" in box:
+                layout_data[page_key].append(box["coordinate"])
+        markdown_parts.append(f"<!-- START OF PAGE {idx} -->\n{extract_markdown(res)}")
+    return layout_data, "\n\n".join(markdown_parts).strip()
+
+
+def main() -> int:
+    started = time.perf_counter()
+    parser = build_parser()
+    args = parser.parse_args()
+    input_path = Path(args.input).expanduser() if args.input else default_input_path()
+    input_path = input_path.resolve()
+    if not input_path.exists():
+        parser.error(f"input file not found: {input_path}")
+
+    cfg = tune_environment(args)
+    configure_cv2_threads(cfg.cpu_threads)
+    print(f"Runtime: threads={cfg.cpu_threads}, device={cfg.device or 'auto'}, engine={cfg.engine or 'paddle-default'}, batch={cfg.batch_size}, cache={cfg.cache_dir}")
+
+    t0 = time.perf_counter()
+    images = load_inputs(input_path, cfg.dpi)
+    print(f"Prepared {len(images)} page/image array(s) in {time.perf_counter() - t0:.2f}s")
+
+    t0 = time.perf_counter()
+    pipeline = create_pipeline(args, cfg)
+    print(f"PaddleOCR-VL pipeline loaded in {time.perf_counter() - t0:.2f}s")
+
+    t0 = time.perf_counter()
+    predict_kwargs = {"batch_size": min(cfg.batch_size, len(images))}
+    try:
+        output = pipeline.predict(images, **predict_kwargs)
+    except TypeError:
+        output = pipeline.predict(images)
+    results = list(output)
+    elapsed_infer = time.perf_counter() - t0
+    print(f"Inference complete in {elapsed_infer:.2f}s ({elapsed_infer / max(1, len(images)):.2f}s/page)")
+
+    layout_data, markdown = collect_outputs(results)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "recognized_layout.json"
+    md_path = output_dir / "recognized_text.md"
+    json_path.write_text(json.dumps(layout_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    md_path.write_text(markdown, encoding="utf-8")
+    print(f"Layout JSON: {json_path.resolve()}")
+    print(f"Markdown: {md_path.resolve()}")
+    print(f"Total elapsed: {time.perf_counter() - started:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
