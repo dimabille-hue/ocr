@@ -1,85 +1,120 @@
-# PaddleOCR-VL 1.6 console utility
+# Консольная утилита PaddleOCR-VL 1.6
 
-`test_vl_new.py` is a console runner for local PaddleOCR-VL 1.6 recognition of PDF files and images. The script prepares Paddle/OpenMP CPU settings before importing native libraries, optionally uses GPU autodetection, renders PDF pages directly to RAM, runs `PaddleOCRVL`, and writes layout JSON plus recognized Markdown text.
+`test_vl_new.py` — это консольная утилита для локального распознавания PDF-файлов и изображений через PaddleOCR-VL 1.6. Скрипт заранее настраивает параметры Paddle/OpenMP для CPU до импорта нативных библиотек, при необходимости использует автоопределение GPU, рендерит страницы PDF напрямую в оперативную память, запускает `PaddleOCRVL` и сохраняет JSON с разметкой документа и распознанный Markdown-текст.
 
-## Requirements
+## Требования
 
-Install the native/runtime dependencies that match your machine:
+Установите нативные и runtime-зависимости, подходящие для вашего компьютера:
 
 ```bash
 python -m pip install paddleocr pymupdf opencv-python numpy
 ```
 
-For GPU acceleration, install the PaddlePaddle build that matches your CUDA version according to the official PaddlePaddle/PaddleOCR installation instructions. If `nvidia-smi` is available and works, the utility selects a larger default batch size.
+Для ускорения на GPU установите сборку PaddlePaddle, соответствующую вашей версии CUDA, согласно официальным инструкциям PaddlePaddle/PaddleOCR. Если команда `nvidia-smi` доступна и успешно выполняется, утилита выберет увеличенный batch size по умолчанию.
 
-## Basic usage
+## Базовый запуск
 
 ```bash
 python test_vl_new.py path/to/document.pdf
 ```
 
-If the input path is omitted, the utility looks for `test.pdf`; if it is absent and the current directory contains exactly one PDF, that PDF is used.
+Если путь к входному файлу не указан, утилита ищет `test.pdf`. Если `test.pdf` отсутствует, но в текущей директории есть ровно один PDF-файл, будет использован он.
 
-Output files are written to `output_results/` by default:
+По умолчанию результаты сохраняются в директорию `output_results/`:
 
-- `recognized_layout.json` — filtered layout block coordinates by page.
-- `recognized_text.md` — recognized text/HTML/Markdown by page.
+- `recognized_layout.json` — отфильтрованные координаты блоков разметки по страницам.
+- `recognized_text.md` — распознанный текст/HTML/Markdown по страницам.
 
-## Command-line options
+## Ключи командной строки
 
-| Option | Default | Description |
+| Ключ | Значение по умолчанию | Описание |
 | --- | --- | --- |
-| `input` | `test.pdf` or the only PDF in the current directory | PDF or image path to recognize. Supported image extensions include common BMP/JPEG/PNG/WebP/TIFF/PNM variants. |
-| `--output-dir DIR` | `output_results` | Directory for `recognized_layout.json` and `recognized_text.md`. |
-| `--pipeline-version VERSION` | `v1.6` | PaddleOCR-VL pipeline version passed to `PaddleOCRVL`. |
-| `--engine {auto,paddle,transformers}` | `auto` | `auto` and `paddle` use the PaddleOCR default engine for speed. Use `transformers` only when that backend is explicitly required. |
-| `--device DEVICE` | `auto` | In `auto` mode the device is not forced and PaddleOCR can choose the best available backend. You can set `cpu`, `gpu`, `gpu:0`, `xpu`, `dcu`, etc. |
-| `--threads N` | all logical CPUs | Number of CPU threads used for OpenMP/Paddle/OpenCV-related CPU work. Sets `CPU_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, and `NUMEXPR_NUM_THREADS`. |
-| `--batch-size N` | GPU: `8`; CPU: `4` | Batch size for `pipeline.predict`. The actual value is capped by the number of pages/images in the current input. |
-| `--dpi N` | `150` | PDF render DPI. Lower values are faster and use less RAM; higher values may improve recognition quality for small text. |
-| `--cache-dir DIR` | Linux/macOS: `./paddle_cache`; Windows: `C:/Temp/.paddle` | Paddle/PaddleX cache directory. Also sets `PADDLE_HOME` and `PADDLE_PDX_HOME`. |
-| `--no-layout` | disabled | Disables layout detection when only raw recognition is needed. This can reduce work for simple documents. |
-| `--doc-preprocess` | disabled | Enables document orientation classification and unwarping. This can improve poor scans but is slower, so it is off by default. |
-| `--vl-rec-backend BACKEND` | unset | Optional accelerated VLM server backend, for example `vllm-server`, when using an external inference server. |
-| `--vl-rec-server-url URL` | unset | URL for the accelerated VLM server, for example `http://localhost:8118/v1`. |
-| `--vl-rec-max-concurrency N` | unset | Maximum concurrent VLM server requests when `--vl-rec-backend` is used. |
-| `-h`, `--help` | — | Print the full CLI help. |
+| `input` | `test.pdf` или единственный PDF в текущей директории | Путь к PDF или изображению для распознавания. Поддерживаются распространённые форматы изображений: BMP/JPEG/PNG/WebP/TIFF/PNM и их варианты. |
+| `--output-dir DIR` | `output_results` | Директория для файлов `recognized_layout.json` и `recognized_text.md`. |
+| `--pipeline-version VERSION` | `v1.6` | Версия пайплайна PaddleOCR-VL, передаваемая в `PaddleOCRVL`. |
+| `--engine {auto,paddle,paddle_static,paddle_dynamic,transformers}` | `auto` | `auto` и `paddle` используют стандартный движок PaddleOCR. Для CPU-only можно отдельно протестировать `paddle_static` и `paddle_dynamic`; `transformers` стоит включать только если этот backend действительно нужен. |
+| `--device DEVICE` | `auto` | В режиме `auto` устройство не задаётся принудительно, и PaddleOCR может выбрать лучший доступный backend. Можно указать `cpu`, `gpu`, `gpu:0`, `xpu`, `dcu` и т.д. |
+| `--threads N` | все логические CPU | Количество CPU-потоков именно для PaddleOCR inference. Устанавливает `CPU_NUM_THREADS`, настраивает OpenCV и передаётся в `PaddleOCRVL` как `cpu_threads`. |
+| `--omp-threads N` | `1` | Количество потоков OpenMP/BLAS: `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`. По умолчанию `1`, чтобы убрать предупреждение PaddlePaddle про data parallel и избежать oversubscription. |
+| `--enable-hpi` | выключено | Включает официальный режим high-performance inference PaddleOCR. Для CPU-only стоит протестировать вместе с `--device cpu`. |
+| `--disable-mkldnn` | выключено | Отключает MKL-DNN CPU-ускорение. По умолчанию MKL-DNN включён через параметр `enable_mkldnn=True`. Используйте только для диагностики или если сборка PaddlePaddle работает нестабильно. |
+| `--mkldnn-cache-capacity N` | `32` | Размер кэша MKL-DNN для CPU inference, передаваемый в `PaddleOCRVL` как `mkldnn_cache_capacity`. Большее значение может ускорить повторяющиеся операции, но увеличивает потребление памяти. |
+| `--use-queues` / `--no-use-queues` | `--use-queues` | Включает/отключает внутренние очереди PaddleOCR для асинхронной обработки этапов PDF/layout/VLM. Для больших PDF обычно лучше оставить включённым. |
+| `--render-mode {ram,paddle}` | `ram` | `ram` заранее рендерит PDF в NumPy-массивы, как раньше. `paddle` передаёт путь к файлу напрямую в PaddleOCR, чтобы использовать встроенную обработку PDF и очереди. |
+| `--stream` | выключено | Использует `predict_iter()` при наличии метода, чтобы получать результаты итератором и меньше нагружать память на больших документах. |
+| `--min-pixels N` | PaddleOCR default | Минимальное число пикселей входа VL-модели. Значение `0` не передаёт параметр в PaddleOCR. |
+| `--max-pixels N` | PaddleOCR default | Максимальное число пикселей входа VL-модели. На CPU уменьшение значения может заметно ускорить обработку ценой качества мелкого текста. |
+| `--batch-size N` | GPU: `8`; CPU: `4` | Batch size для `pipeline.predict`. Фактическое значение ограничивается количеством страниц/изображений во входном файле. |
+| `--dpi N` | `150` | DPI для рендера PDF. Меньшие значения быстрее и требуют меньше памяти; большие значения могут улучшить качество распознавания мелкого текста. |
+| `--cache-dir DIR` | Linux/macOS: `./paddle_cache`; Windows: `C:/Temp/.paddle` и `C:/Temp/.paddlex` | Директория кэша Paddle. На Windows без `--cache-dir` принудительно задаются `PADDLE_HOME=C:/Temp/.paddle`, `PADDLE_PDX_HOME=C:/Temp/.paddlex`, а также `HOME`/`USERPROFILE`/`HOMEDRIVE`/`HOMEPATH` указывают на `C:/Temp`, чтобы PaddleX не искал `.paddlex/official_models` в профиле пользователя с кириллицей. Если указать `--cache-dir`, `PADDLE_HOME` будет равен этому пути, а `PADDLE_PDX_HOME` — поддиректории `paddlex`. |
+| `--no-layout` | выключено | Отключает распознавание структуры/layout, если нужен только сырой текст. Может уменьшить объём вычислений для простых документов. |
+| `--doc-preprocess` | выключено | Включает классификацию ориентации документа и исправление деформаций. Может улучшить качество плохих сканов, но замедляет обработку, поэтому по умолчанию выключено. |
+| `--vl-rec-backend BACKEND` | не задано | Опциональный backend ускоренного VLM-сервера, например `vllm-server`, если используется внешний сервер инференса. |
+| `--vl-rec-server-url URL` | не задано | URL ускоренного VLM-сервера, например `http://localhost:8118/v1`. |
+| `--vl-rec-max-concurrency N` | не задано | Максимальное количество параллельных запросов к VLM-серверу при использовании `--vl-rec-backend`. |
+| `-h`, `--help` | — | Вывести полную справку по CLI. |
 
-## Performance-oriented examples
+## Примеры запуска для производительности
 
-### Fast local auto mode
+### Быстрый локальный auto-режим
 
 ```bash
 python test_vl_new.py test5str.pdf
 ```
 
-Use this first. It keeps the PaddleOCR default engine, does not force CPU/GPU manually, uses all logical CPU threads, and uses an adaptive batch size.
+Начните с этого варианта. Он использует стандартный движок PaddleOCR, не принуждает CPU/GPU вручную, задействует все логические CPU-потоки и выбирает адаптивный batch size.
 
-### Force CPU and limit threads
+### Принудительно использовать CPU и ограничить потоки
 
 ```bash
-python test_vl_new.py test5str.pdf --device cpu --threads 8 --batch-size 2
+python test_vl_new.py test5str.pdf --device cpu --threads 8 --omp-threads 1 --batch-size 2 --enable-hpi
 ```
 
-This is useful when the machine is shared with other workloads or when too many OpenMP threads cause contention.
+Полезно, если компьютер параллельно занят другими задачами или слишком большое число OpenMP-потоков создаёт конкуренцию за ресурсы.
 
-### Force a specific GPU
+
+### Сравнить движки Paddle на CPU
+
+```bash
+python test_vl_new.py test5str.pdf --device cpu --engine paddle_static --threads 8 --enable-hpi
+python test_vl_new.py test5str.pdf --device cpu --engine paddle_dynamic --threads 8 --enable-hpi
+```
+
+На разных CPU быстрее может оказаться разный вариант движка, поэтому `paddle_static` и `paddle_dynamic` лучше сравнивать на вашем документе.
+
+### Передать PDF напрямую в PaddleOCR и включить streaming
+
+```bash
+python test_vl_new.py test5str.pdf --device cpu --render-mode paddle --stream --use-queues
+```
+
+Этот режим полезен для больших PDF: PaddleOCR сам обрабатывает путь к файлу, а `--stream` позволяет получать результаты через итератор.
+
+### Ограничить размер входа VL-модели на CPU
+
+```bash
+python test_vl_new.py test5str.pdf --device cpu --max-pixels 1600000
+```
+
+Меньший `--max-pixels` обычно ускоряет CPU-инференс и снижает расход RAM, но может ухудшить распознавание мелкого текста.
+
+### Принудительно использовать конкретную GPU
 
 ```bash
 python test_vl_new.py test5str.pdf --device gpu:0 --batch-size 8
 ```
 
-Use this when multiple accelerators are present or when auto-selection does not choose the expected device.
+Используйте этот вариант, если в системе несколько ускорителей или автоопределение выбрало не то устройство.
 
-### Faster PDF rendering with lower resolution
+### Ускорить рендер PDF за счёт меньшего разрешения
 
 ```bash
 python test_vl_new.py test5str.pdf --dpi 120
 ```
 
-Lower DPI reduces render time and RAM use. If recognition quality drops, return to `150` or try a higher value such as `200`.
+Меньший DPI сокращает время рендера и расход оперативной памяти. Если качество распознавания ухудшилось, вернитесь к `150` или попробуйте более высокое значение, например `200`.
 
-### Use an accelerated VLM server
+### Использовать ускоренный VLM-сервер
 
 ```bash
 python test_vl_new.py test5str.pdf \
@@ -88,28 +123,32 @@ python test_vl_new.py test5str.pdf \
   --vl-rec-max-concurrency 4
 ```
 
-Use this mode only after starting a compatible local VLM inference server. It is intended for high-throughput setups where the VLM part is served separately.
+Используйте этот режим только после запуска совместимого локального VLM-сервера инференса. Он предназначен для высокопроизводительных конфигураций, где VLM-часть обслуживается отдельным сервером.
 
-### Disable layout detection for simple text-only input
+### Отключить layout для простого текстового изображения
 
 ```bash
 python test_vl_new.py scan.png --no-layout
 ```
 
-This can reduce overhead when page structure is not needed.
+Это может снизить накладные расходы, если структура страницы не нужна.
 
-### Enable preprocessing for rotated or warped scans
+### Включить preprocessing для повёрнутых или деформированных сканов
 
 ```bash
 python test_vl_new.py bad_scan.pdf --doc-preprocess
 ```
 
-This is slower, but may improve quality for rotated pages or distorted scans.
+Этот режим медленнее, но может улучшить качество для повёрнутых страниц или искажённых сканов.
 
-## Tuning notes
+## Рекомендации по настройке скорости
 
-- The biggest speed wins usually come from using a compatible GPU build of PaddlePaddle and keeping the default PaddleOCR engine instead of forcing `transformers`.
-- `--threads` should not always be set to the highest possible value. On some CPUs, using fewer threads can be faster because it avoids memory-bandwidth and OpenMP scheduling contention.
-- `--dpi` has a direct effect on image size. For large PDFs, test `120`, `150`, and `200` DPI on a representative document and compare both speed and quality.
-- Keep `--doc-preprocess` disabled unless the input really needs orientation correction or unwarping.
-- Increase `--batch-size` carefully. Larger batches can improve GPU throughput but may exhaust VRAM/RAM.
+- Для CPU-only режима используйте `--device cpu`, подберите `--threads`, оставьте MKL-DNN включённым и отдельно протестируйте `--enable-hpi`. `--omp-threads` лучше начинать с `1`, чтобы не получить предупреждение PaddlePaddle и конкуренцию потоков.
+- Для больших PDF попробуйте `--render-mode paddle --stream --use-queues`, чтобы задействовать встроенную обработку PDF и не рендерить весь документ в RAM заранее.
+- Для ускорения VL-части на CPU тестируйте `--max-pixels`: чем меньше лимит, тем быстрее обработка, но тем выше риск потери качества на мелком тексте.
+- На Windows кэш по умолчанию вынесен в `C:/Temp/.paddle` и `C:/Temp/.paddlex`, а home-переменные процесса указывают на `C:/Temp`, чтобы PaddleX не использовал путь профиля пользователя с русскими символами.
+- Самый заметный прирост скорости обычно даёт совместимая GPU-сборка PaddlePaddle и использование стандартного движка PaddleOCR вместо принудительного `transformers`.
+- `--threads` не всегда нужно выставлять в максимально возможное значение. На некоторых CPU меньшее число потоков работает быстрее из-за меньшей конкуренции за память и меньших накладных расходов OpenMP.
+- `--dpi` напрямую влияет на размер изображений. Для больших PDF протестируйте `120`, `150` и `200` DPI на типовом документе и сравните скорость с качеством.
+- Держите `--doc-preprocess` выключенным, если входным данным не требуется исправление ориентации или деформаций.
+- Увеличивайте `--batch-size` осторожно. Большие batch size могут повысить throughput на GPU, но способны исчерпать VRAM/RAM.

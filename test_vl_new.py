@@ -32,7 +32,8 @@ class RuntimeConfig:
     engine: str | None
     batch_size: int
     dpi: int
-    cache_dir: Path
+    paddle_home: Path
+    paddlex_home: Path
 
 
 def positive_int(value: str) -> int:
@@ -47,9 +48,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("input", nargs="?", default=None, help="PDF or image path. Defaults to test.pdf, or the only PDF in the directory.")
     parser.add_argument("--output-dir", default="output_results", help="Directory for recognized_layout.json and recognized_text.md")
     parser.add_argument("--pipeline-version", default="v1.6", help="PaddleOCR-VL pipeline version")
-    parser.add_argument("--engine", choices=("auto", "paddle", "transformers"), default="auto", help="Use PaddleOCR default engine for speed unless transformers is explicitly required")
+    parser.add_argument("--engine", choices=("auto", "paddle", "paddle_static", "paddle_dynamic", "transformers"), default="auto", help="Use PaddleOCR default engine for speed unless transformers is explicitly required")
     parser.add_argument("--device", default="auto", help="auto, cpu, gpu, gpu:0, xpu, dcu, etc. auto lets PaddleOCR prefer GPU and fall back to CPU")
-    parser.add_argument("--threads", type=positive_int, default=0, help="CPU threads. Default: all logical CPUs")
+    parser.add_argument("--threads", type=positive_int, default=0, help="PaddleOCR CPU inference threads. Default: all logical CPUs")
+    parser.add_argument("--omp-threads", type=positive_int, default=1, help="OpenMP/BLAS threads. Default: 1 to avoid Paddle data-parallel oversubscription")
+    parser.add_argument("--enable-hpi", action="store_true", help="Enable PaddleOCR high-performance inference mode")
+    parser.add_argument("--disable-mkldnn", action="store_true", help="Disable MKL-DNN CPU acceleration; enabled by default")
+    parser.add_argument("--mkldnn-cache-capacity", type=positive_int, default=32, help="MKL-DNN cache capacity for CPU inference. Default: 32")
+    parser.add_argument("--use-queues", action=argparse.BooleanOptionalAction, default=True, help="Use PaddleOCR internal queues for asynchronous PDF/layout/VLM stages")
+    parser.add_argument("--render-mode", choices=("ram", "paddle"), default="ram", help="PDF/image input mode: pre-render to RAM or pass the path directly to PaddleOCR")
+    parser.add_argument("--stream", action="store_true", help="Use predict_iter() when available to stream results")
+    parser.add_argument("--min-pixels", type=positive_int, default=0, help="Minimum input pixels for the VL model; 0 keeps PaddleOCR default")
+    parser.add_argument("--max-pixels", type=positive_int, default=0, help="Maximum input pixels for the VL model; lower values can speed up CPU inference")
     parser.add_argument("--batch-size", type=positive_int, default=0, help="Prediction batch size. Default: GPU=8, CPU=min(4,pages)")
     parser.add_argument("--dpi", type=positive_int, default=150, help="PDF render DPI. Lower is faster; 150 is a good speed/quality default")
     parser.add_argument("--cache-dir", default=None, help="Paddle cache directory. Default: ./paddle_cache, or C:/Temp/.paddle on Windows")
@@ -78,28 +88,41 @@ def detect_nvidia_gpu() -> bool:
     return result.returncode == 0
 
 
-def choose_cache_dir(raw: str | None) -> Path:
+def choose_cache_dirs(raw: str | None) -> tuple[Path, Path]:
     if raw:
-        return Path(raw).expanduser().resolve()
+        paddle_home = Path(raw).expanduser().resolve()
+        return paddle_home, paddle_home / "paddlex"
     if platform.system().lower() == "windows":
-        return Path("C:/Temp/.paddle")
-    return (Path.cwd() / "paddle_cache").resolve()
+        # Keep model caches outside user profiles to avoid Unicode/Cyrillic path
+        # issues in Paddle/PaddleX native dependencies on Windows.
+        return Path("C:/Temp/.paddle"), Path("C:/Temp/.paddlex")
+    paddle_home = (Path.cwd() / "paddle_cache").resolve()
+    return paddle_home, paddle_home / "paddlex"
 
 
 def tune_environment(args: argparse.Namespace) -> RuntimeConfig:
     cpu_threads = args.threads or max(1, multiprocessing.cpu_count())
-    cache_dir = choose_cache_dir(args.cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    paddle_home, paddlex_home = choose_cache_dirs(args.cache_dir)
+    paddle_home.mkdir(parents=True, exist_ok=True)
+    paddlex_home.mkdir(parents=True, exist_ok=True)
 
-    os.environ.setdefault("PADDLE_HOME", str(cache_dir))
-    os.environ.setdefault("PADDLE_PDX_HOME", str(cache_dir / "paddlex"))
+    os.environ["PADDLE_HOME"] = str(paddle_home)
+    os.environ["PADDLE_PDX_HOME"] = str(paddlex_home)
+    if platform.system().lower() == "windows" and args.cache_dir is None:
+        # PaddleX versions used by PaddleOCR-VL may still resolve official_models
+        # under Path.home() instead of PADDLE_PDX_HOME. Point home-related
+        # variables at C:/Temp before importing paddleocr to avoid Cyrillic paths.
+        os.environ["HOME"] = "C:/Temp"
+        os.environ["USERPROFILE"] = "C:/Temp"
+        os.environ["HOMEDRIVE"] = "C:"
+        os.environ["HOMEPATH"] = "/Temp"
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     os.environ.setdefault("PADDLE_DISABLE_WARNINGS", "1")
     os.environ["CPU_NUM_THREADS"] = str(cpu_threads)
-    os.environ["OMP_NUM_THREADS"] = str(cpu_threads)
-    os.environ.setdefault("MKL_NUM_THREADS", str(cpu_threads))
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(cpu_threads))
-    os.environ.setdefault("NUMEXPR_NUM_THREADS", str(cpu_threads))
+    os.environ["OMP_NUM_THREADS"] = str(args.omp_threads)
+    os.environ.setdefault("MKL_NUM_THREADS", str(args.omp_threads))
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(args.omp_threads))
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", str(args.omp_threads))
     os.environ.setdefault("FLAGS_allocator_strategy", "auto_growth")
 
     device = None if args.device == "auto" else args.device
@@ -107,7 +130,7 @@ def tune_environment(args: argparse.Namespace) -> RuntimeConfig:
     engine = None if args.engine in ("auto", "paddle") else args.engine
     default_batch = 8 if gpu_available or (device and device.startswith("gpu")) else 4
     batch_size = args.batch_size or default_batch
-    return RuntimeConfig(cpu_threads=cpu_threads, device=device, engine=engine, batch_size=batch_size, dpi=args.dpi, cache_dir=cache_dir)
+    return RuntimeConfig(cpu_threads=cpu_threads, device=device, engine=engine, batch_size=batch_size, dpi=args.dpi, paddle_home=paddle_home, paddlex_home=paddlex_home)
 
 
 def configure_cv2_threads(cpu_threads: int) -> None:
@@ -155,7 +178,16 @@ def create_pipeline(args: argparse.Namespace, cfg: RuntimeConfig) -> Any:
         "use_doc_orientation_classify": bool(args.doc_preprocess),
         "use_doc_unwarping": bool(args.doc_preprocess),
         "use_layout_detection": not bool(args.no_layout),
+        "enable_hpi": bool(args.enable_hpi),
+        "enable_mkldnn": not bool(args.disable_mkldnn),
+        "mkldnn_cache_capacity": args.mkldnn_cache_capacity,
+        "cpu_threads": cfg.cpu_threads,
+        "use_queues": bool(args.use_queues),
     }
+    if args.min_pixels:
+        kwargs["min_pixels"] = args.min_pixels
+    if args.max_pixels:
+        kwargs["max_pixels"] = args.max_pixels
     if cfg.device is not None:
         kwargs["device"] = cfg.device
     if cfg.engine is not None:
@@ -210,30 +242,46 @@ def main() -> int:
     input_path = input_path.resolve()
     if not input_path.exists():
         parser.error(f"input file not found: {input_path}")
+    if args.min_pixels and args.max_pixels and args.min_pixels > args.max_pixels:
+        parser.error("--min-pixels cannot be greater than --max-pixels")
 
     cfg = tune_environment(args)
     configure_cv2_threads(cfg.cpu_threads)
-    print(f"Runtime: threads={cfg.cpu_threads}, device={cfg.device or 'auto'}, engine={cfg.engine or 'paddle-default'}, batch={cfg.batch_size}, cache={cfg.cache_dir}")
+    print(
+        f"Runtime: threads={cfg.cpu_threads}, omp_threads={args.omp_threads}, device={cfg.device or 'auto'}, "
+        f"engine={cfg.engine or 'paddle-default'}, batch={cfg.batch_size}, "
+        f"hpi={args.enable_hpi}, mkldnn={not args.disable_mkldnn}, "
+        f"mkldnn_cache={args.mkldnn_cache_capacity}, use_queues={args.use_queues}, "
+        f"render_mode={args.render_mode}, stream={args.stream}, "
+        f"paddle_home={cfg.paddle_home}, paddlex_home={cfg.paddlex_home}"
+    )
 
     t0 = time.perf_counter()
-    images = load_inputs(input_path, cfg.dpi)
-    print(f"Prepared {len(images)} page/image array(s) in {time.perf_counter() - t0:.2f}s")
+    if args.render_mode == "ram":
+        input_payload: Any = load_inputs(input_path, cfg.dpi)
+        item_count = len(input_payload)
+        print(f"Prepared {item_count} page/image array(s) in {time.perf_counter() - t0:.2f}s")
+    else:
+        input_payload = str(input_path)
+        item_count = 1
+        print(f"Using PaddleOCR direct path input in {time.perf_counter() - t0:.2f}s")
 
     t0 = time.perf_counter()
     pipeline = create_pipeline(args, cfg)
     print(f"PaddleOCR-VL pipeline loaded in {time.perf_counter() - t0:.2f}s")
 
     t0 = time.perf_counter()
-    predict_kwargs = {"batch_size": min(cfg.batch_size, len(images))}
+    predict_kwargs = {"batch_size": min(cfg.batch_size, item_count) if args.render_mode == "ram" else cfg.batch_size}
+    predict_fn = pipeline.predict_iter if args.stream and hasattr(pipeline, "predict_iter") else pipeline.predict
     try:
-        output = pipeline.predict(images, **predict_kwargs)
+        output = predict_fn(input_payload, **predict_kwargs)
     except TypeError:
-        output = pipeline.predict(images)
-    results = list(output)
+        output = predict_fn(input_payload)
+    layout_data, markdown = collect_outputs(output)
     elapsed_infer = time.perf_counter() - t0
-    print(f"Inference complete in {elapsed_infer:.2f}s ({elapsed_infer / max(1, len(images)):.2f}s/page)")
+    processed_pages = max(1, len(layout_data))
+    print(f"Inference complete in {elapsed_infer:.2f}s ({elapsed_infer / processed_pages:.2f}s/page)")
 
-    layout_data, markdown = collect_outputs(results)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     json_path = output_dir / "recognized_layout.json"
