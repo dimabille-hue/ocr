@@ -1,8 +1,8 @@
 # Direct PaddleOCR OCR
 
-`direct_paddle_ocr_v6.py` — отдельный упрощённый CLI-скрипт для распознавания текста из PDF и изображений через PaddleOCR 3.x. Название файла исторически содержит `v6`, но для русского языка скрипт по умолчанию использует `--ocr-version PP-OCRv5`, потому что в PaddleOCR для `PP-OCRv6` нет русской/кириллической модели распознавания.
+`direct_paddle_ocr_v6.py` — отдельный упрощённый CLI-скрипт для распознавания текста из PDF и изображений через PaddleOCR 3.x. Для русского языка скрипт по умолчанию оставляет `--ocr-version PP-OCRv6`, но принудительно выбирает кириллическую модель распознавания `cyrillic_PP-OCRv5_mobile_rec`, потому что официальная документация PP-OCRv6 описывает встроенную модель распознавания как модель для 50 языков: китайский, английский, японский и 46 языков на латинице.
 
-Скрипт нужен, когда требуется только сырой OCR-текст без VL-разметки документа. Для русскоязычных кадастровых, технических и похожих сканов по умолчанию используется связка `--lang ru --ocr-version PP-OCRv5`. Если принудительно указать `--ocr-version PP-OCRv6 --lang ru`, скрипт остановится с понятной ошибкой до загрузки PaddleOCR.
+Скрипт нужен, когда требуется только сырой OCR-текст без VL-разметки документа. Для русскоязычных кадастровых, технических и похожих сканов по умолчанию используется связка `--ocr-version PP-OCRv6 --lang ru --text-recognition-model-name cyrillic_PP-OCRv5_mobile_rec`. Это даёт PP-OCRv6-пайплайн/детекцию и явную кириллическую модель распознавания.
 
 ## Установка зависимостей
 
@@ -30,7 +30,7 @@ python direct_paddle_ocr_v6.py scan.png --output scan.txt
 Для русского документа рекомендуется явно оставить русский язык:
 
 ```bash
-python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv5 --pdf-dpi 300 --preprocess grayscale
+python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv6 --pdf-dpi 300 --preprocess grayscale
 ```
 
 ## Все ключи запуска CLI
@@ -40,8 +40,9 @@ python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv5 --pdf-d
 | `input` | `test.pdf` | Входной PDF или изображение. Поддерживаются PDF и распространённые изображения: BMP, JPEG, PNG, WebP, TIFF, PNM и варианты этих форматов. |
 | `--output PATH` | `ocr_result.txt` | UTF-8 файл, куда сохраняется распознанный текст. |
 | `--device DEVICE` | `cpu` | Устройство PaddleOCR: `cpu`, `gpu`, `gpu:0`, `xpu` и т.д. |
-| `--lang LANG` | `ru` | Язык распознавания. Для русского текста используйте `ru`; если поставить неподходящий язык, кириллица распознаётся очень плохо. |
-| `--ocr-version VERSION` | `PP-OCRv5` | Семейство моделей PaddleOCR. Для русского/кириллицы нужен `PP-OCRv5`; `PP-OCRv6` не поддерживает `lang=ru` и вызовет ошибку PaddleOCR. |
+| `--lang LANG` | `ru` | Язык распознавания. Для русского текста используйте `ru`; скрипт по этому значению автоматически выбирает кириллическую recognition-модель, если не задан `--text-recognition-model-name`. |
+| `--ocr-version VERSION` | `PP-OCRv6` | Семейство/версия OCR-пайплайна PaddleOCR. По умолчанию используется `PP-OCRv6`. |
+| `--text-recognition-model-name MODEL` | для `--lang ru`: `cyrillic_PP-OCRv5_mobile_rec`; иначе авто | Явная модель распознавания текста. Для русского языка используется принудительно, чтобы не получить английско-латинское распознавание. |
 | `--cache-dir DIR` | Windows: `C:/Temp/.paddle`; Linux/macOS: `./paddle_cache` | Каталог кэша Paddle. Для PaddleX внутри него используется подкаталог `paddlex`; на Windows также задаются переменные окружения, чтобы обойти проблемы с кириллическим путём профиля пользователя. |
 | `--pdf-dpi N` | `300` | DPI рендера PDF-страниц перед OCR. Для сканов с мелким текстом попробуйте `300` или `400`. Используется только если не задан `--zoom`. |
 | `--zoom N` | не задан | Альтернативный коэффициент рендера PDF через PyMuPDF. Если указан, переопределяет `--pdf-dpi`. Например, `--zoom 4` примерно соответствует 288 DPI. |
@@ -58,19 +59,19 @@ python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv5 --pdf-d
 ### Базовый русский OCR на CPU
 
 ```bash
-python direct_paddle_ocr_v6.py test.pdf --output ocr_result.txt --device cpu --lang ru --ocr-version PP-OCRv5
+python direct_paddle_ocr_v6.py test.pdf --output ocr_result.txt --device cpu --lang ru --ocr-version PP-OCRv6
 ```
 
 ### Повысить DPI для мелкого текста
 
 ```bash
-python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv5 --pdf-dpi 400
+python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv6 --pdf-dpi 400
 ```
 
 ### Попробовать бинаризацию для бледного скана
 
 ```bash
-python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv5 --pdf-dpi 400 --preprocess binarize
+python direct_paddle_ocr_v6.py test.pdf --lang ru --ocr-version PP-OCRv6 --pdf-dpi 400 --preprocess binarize
 ```
 
 ### Сохранить изображения, которые ушли в OCR
@@ -94,7 +95,7 @@ python direct_paddle_ocr_v6.py rotated_scan.pdf \
 
 ## Что делать, если русский текст распознаётся плохо
 
-1. Проверьте, что используется `--lang ru --ocr-version PP-OCRv5`. `PP-OCRv6` не поддерживает русский язык в PaddleOCR.
+1. Проверьте, что используется `--lang ru`. В логе и `--help` должно быть видно, что для русского автоматически выбирается `cyrillic_PP-OCRv5_mobile_rec` при `--ocr-version PP-OCRv6`.
 2. Попробуйте увеличить `--pdf-dpi` до `400`.
 3. Сравните `--preprocess grayscale`, `--preprocess none` и `--preprocess binarize`.
 4. Используйте `--debug-images-dir`, чтобы увидеть реальное изображение, отправляемое в OCR.

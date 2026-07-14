@@ -4,8 +4,8 @@
 This script uses the PaddleOCR 3.x ``PaddleOCR.predict()`` API. It is
 intentionally simpler than the PaddleOCR-VL runner: it extracts recognized
 text lines only and writes them to a UTF-8 text file. The file name is kept for
-backward compatibility, but Russian OCR defaults to PP-OCRv5 because PP-OCRv6
-does not provide a Russian/Cyrillic recognition model.
+backward compatibility. For Russian OCR it keeps PP-OCRv6 as the pipeline
+version and explicitly selects a Cyrillic text recognition model.
 """
 
 from __future__ import annotations
@@ -60,21 +60,30 @@ class DirectPaddleOCRv6Processor:
         device: str,
         lang: str,
         ocr_version: str,
+        text_recognition_model_name: str | None,
         enable_doc_orientation: bool,
         enable_doc_unwarping: bool,
         enable_textline_orientation: bool,
     ) -> None:
         from paddleocr import PaddleOCR
 
-        print(f"[...] Инициализация PaddleOCR ({device}, lang={lang}, ocr_version={ocr_version})...")
-        self.ocr_engine = PaddleOCR(
-            device=device,
-            ocr_version=ocr_version,
-            lang=lang,
-            use_doc_orientation_classify=enable_doc_orientation,
-            use_doc_unwarping=enable_doc_unwarping,
-            use_textline_orientation=enable_textline_orientation,
+        print(
+            f"[...] Инициализация PaddleOCR "
+            f"({device}, lang={lang}, ocr_version={ocr_version}, "
+            f"text_recognition_model={text_recognition_model_name or 'auto'})..."
         )
+        kwargs: dict[str, Any] = {
+            "device": device,
+            "ocr_version": ocr_version,
+            "use_doc_orientation_classify": enable_doc_orientation,
+            "use_doc_unwarping": enable_doc_unwarping,
+            "use_textline_orientation": enable_textline_orientation,
+        }
+        if text_recognition_model_name:
+            kwargs["text_recognition_model_name"] = text_recognition_model_name
+        else:
+            kwargs["lang"] = lang
+        self.ocr_engine = PaddleOCR(**kwargs)
 
     def extract_text(self, img_bgr: Any) -> str:
         if img_bgr is None:
@@ -172,13 +181,12 @@ def recognize_file(
     raise ValueError(f"Неподдерживаемый формат файла: {ext}")
 
 
-def validate_ocr_version_lang(parser: argparse.ArgumentParser, ocr_version: str, lang: str) -> None:
-    cyrillic_langs = {"ru", "uk", "be", "bg", "sr", "mn", "cyrillic"}
-    if ocr_version == "PP-OCRv6" and lang.lower() in cyrillic_langs:
-        parser.error(
-            "PP-OCRv6 has no Cyrillic/Russian recognition model in PaddleOCR. "
-            "Use --ocr-version PP-OCRv5 with --lang ru."
-        )
+def default_text_recognition_model(lang: str, raw_model_name: str | None) -> str | None:
+    if raw_model_name:
+        return raw_model_name
+    if lang.lower() in {"ru", "uk", "be", "bg", "sr", "mn", "cyrillic"}:
+        return "cyrillic_PP-OCRv5_mobile_rec"
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -187,7 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", default="ocr_result.txt", help="UTF-8 text output path. Default: ocr_result.txt")
     parser.add_argument("--device", default="cpu", help="PaddleOCR device, e.g. cpu, gpu, gpu:0. Default: cpu")
     parser.add_argument("--lang", default="ru", help="Recognition language. Default: ru for Russian/Cyrillic documents")
-    parser.add_argument("--ocr-version", default="PP-OCRv5", help="PaddleOCR model family. Default: PP-OCRv5 because PP-OCRv6 does not provide Russian/Cyrillic models")
+    parser.add_argument("--ocr-version", default="PP-OCRv6", help="PaddleOCR pipeline/model family. Default: PP-OCRv6")
+    parser.add_argument("--text-recognition-model-name", default=None, help="Explicit recognition model. Default for --lang ru: cyrillic_PP-OCRv5_mobile_rec")
     parser.add_argument("--cache-dir", default=None, help="Paddle cache directory. Default: C:/Temp on Windows, ./paddle_cache elsewhere")
     parser.add_argument("--pdf-dpi", type=int, default=300, help="PDF render DPI. Default: 300 for scanned Russian documents")
     parser.add_argument("--zoom", type=float, default=None, help="Optional PDF render zoom factor; overrides --pdf-dpi when set")
@@ -203,7 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    validate_ocr_version_lang(parser, args.ocr_version, args.lang)
+    text_recognition_model_name = default_text_recognition_model(args.lang, args.text_recognition_model_name)
     input_path = Path(args.input).expanduser().resolve()
     if not input_path.exists():
         parser.error(f"input file not found: {input_path}")
@@ -219,6 +228,7 @@ def main() -> int:
         args.device,
         args.lang,
         args.ocr_version,
+        text_recognition_model_name,
         args.enable_doc_orientation,
         args.enable_doc_unwarping,
         args.enable_textline_orientation,
@@ -229,7 +239,7 @@ def main() -> int:
     )
 
     if not args.no_print_result:
-        print("\n=== РЕЗУЛЬТАТ РАСПОЗНАВАНИЯ (PP-OCRv6) ===")
+        print(f"\n=== РЕЗУЛЬТАТ РАСПОЗНАВАНИЯ ({args.ocr_version}) ===")
         print(extracted_text)
 
     output_path = Path(args.output)
