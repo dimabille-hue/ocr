@@ -152,3 +152,40 @@ python test_vl_new.py bad_scan.pdf --doc-preprocess
 - `--dpi` напрямую влияет на размер изображений. Для больших PDF протестируйте `120`, `150` и `200` DPI на типовом документе и сравните скорость с качеством.
 - Держите `--doc-preprocess` выключенным, если входным данным не требуется исправление ориентации или деформаций.
 - Увеличивайте `--batch-size` осторожно. Большие batch size могут повысить throughput на GPU, но способны исчерпать VRAM/RAM.
+
+## Альтернативный прямой PP-OCRv6 OCR
+
+`direct_paddle_ocr_v6.py` — более простой скрипт для случаев, когда нужен только обычный OCR-текст без VL-разметки документа. Он использует актуальный API PaddleOCR 3.x: `PaddleOCR(..., ocr_version="PP-OCRv6", lang="ru")` и вызов `predict()` вместо устаревшего `ocr(..., cls=...)`. По умолчанию выбран русский язык распознавания (`--lang ru`), так как для русскоязычных кадастровых/технических документов английская модель распознавания даёт очень плохой результат.
+
+Базовый запуск:
+
+```bash
+python direct_paddle_ocr_v6.py test.pdf
+```
+
+Результат печатается в консоль и сохраняется в `ocr_result.txt`. Поддерживаются PDF и те же распространённые форматы изображений, что и в основном VL-скрипте.
+
+Полезные параметры:
+
+| Ключ | Значение по умолчанию | Описание |
+| --- | --- | --- |
+| `input` | `test.pdf` | Путь к PDF или изображению. |
+| `--output PATH` | `ocr_result.txt` | Файл для сохранения распознанного UTF-8 текста. |
+| `--device DEVICE` | `cpu` | Устройство PaddleOCR: `cpu`, `gpu`, `gpu:0` и т.д. |
+| `--lang LANG` | `ru` | Язык модели распознавания. Для приложенного документа нужен `ru`, иначе кириллица распознаётся как латиница/мусор. |
+| `--cache-dir DIR` | Linux/macOS: `./paddle_cache`; Windows: `C:/Temp/.paddle` и `C:/Temp/.paddlex` | Директория кэша Paddle/PaddleX. |
+| `--pdf-dpi N` | `300` | DPI рендера PDF-страниц. Для сканов с мелким русским текстом 300 DPI обычно лучше прежнего рендера около 144 DPI. |
+| `--zoom N` | не задан | Необязательный коэффициент рендера PDF-страниц; если задан, переопределяет `--pdf-dpi`. |
+| `--preprocess {none,grayscale,binarize}` | `grayscale` | Предобработка изображения перед OCR. `grayscale` обычно стабильнее для сканов, `binarize` можно попробовать для бледного/шумного текста. |
+
+Примеры:
+
+```bash
+python direct_paddle_ocr_v6.py test5str.pdf --output ocr_result.txt --device cpu --lang ru
+python direct_paddle_ocr_v6.py scan.png --output scan.txt --device gpu:0 --lang ru
+python direct_paddle_ocr_v6.py test.pdf --pdf-dpi 400 --preprocess binarize
+```
+
+Если качество на конкретном скане всё ещё низкое, сначала пробуйте `--pdf-dpi 400`, затем `--preprocess binarize`; для документов с таблицами иногда лучше оставить `--preprocess grayscale` или `--preprocess none`.
+
+На Windows скрипт до импорта PaddleOCR задаёт `PADDLE_HOME`, `PADDLE_PDX_HOME`, `PADDLE_PDX_CACHE_HOME`, отключает проверку источника моделей PaddleX и предупреждения Paddle, чтобы избежать проблем с кэшем в профилях пользователей с кириллическими путями.

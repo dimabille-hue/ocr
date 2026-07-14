@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Direct PP-OCRv6 text extractor for PDF files and images.
+
+This script uses the PaddleOCR 3.x ``PaddleOCR.predict()`` API with the
+PP-OCRv6 model. It is intentionally simpler than the PaddleOCR-VL runner: it
+extracts recognized text lines only and writes them to a UTF-8 text file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import platform
+import warnings
+from pathlib import Path
+from typing import Any
+
+IMAGE_SUFFIXES = {".bmp", ".dib", ".jpeg", ".jpg", ".jpe", ".jp2", ".png", ".webp", ".pbm", ".pgm", ".ppm", ".pxm", ".pnm", ".tif", ".tiff"}
+
+
+def configure_environment(cache_dir: Path | None) -> tuple[Path, Path]:
+    """Set Paddle cache/warning flags before importing PaddleOCR."""
+    if cache_dir is not None:
+        paddle_home = cache_dir.expanduser().resolve()
+        paddlex_home = paddle_home / "paddlex"
+    elif platform.system().lower() == "windows":
+        paddle_home = Path("C:/Temp/.paddle")
+        paddlex_home = Path("C:/Temp/.paddlex")
+        os.environ.setdefault("HOME", "C:/Temp")
+        os.environ.setdefault("USERPROFILE", "C:/Temp")
+        os.environ.setdefault("HOMEDRIVE", "C:")
+        os.environ.setdefault("HOMEPATH", "/Temp")
+    else:
+        paddle_home = (Path.cwd() / "paddle_cache").resolve()
+        paddlex_home = paddle_home / "paddlex"
+
+    paddle_home.mkdir(parents=True, exist_ok=True)
+    paddlex_home.mkdir(parents=True, exist_ok=True)
+    os.environ["PADDLE_HOME"] = str(paddle_home)
+    os.environ["PADDLE_PDX_HOME"] = str(paddlex_home)
+    os.environ["PADDLE_PDX_CACHE_HOME"] = str(paddlex_home)
+    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+    os.environ.setdefault("PADDLE_DISABLE_WARNINGS", "1")
+    os.environ.setdefault("FLAGS_enable_pir_api", "0")
+    os.environ.setdefault("FLAGS_minloglevel", "2")
+    os.environ.setdefault("GLOG_minloglevel", "2")
+    logging.getLogger("ppocr").setLevel(logging.ERROR)
+    warnings.filterwarnings("ignore", category=DeprecationWarning)
+    return paddle_home, paddlex_home
+
+
+class DirectPaddleOCRv6Processor:
+    """Thin wrapper around PaddleOCR 3.x PP-OCRv6 text recognition."""
+
+    def __init__(self, device: str, lang: str) -> None:
+        from paddleocr import PaddleOCR
+
+        print(f"[...] Инициализация PP-OCRv6 ({device}, lang={lang})...")
+        self.ocr_engine = PaddleOCR(
+            device=device,
+            ocr_version="PP-OCRv6",
+            lang=lang,
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+        )
+
+    def extract_text(self, img_bgr: Any) -> str:
+        if img_bgr is None:
+            return ""
+
+        result = self.ocr_engine.predict(img_bgr)
+        page_lines: list[str] = []
+        for res in result:
+            data = res.json if hasattr(res, "json") else res
+            if isinstance(data, dict) and "res" in data:
+                data = data["res"]
+            if isinstance(data, dict):
+                page_lines.extend(str(text) for text in data.get("rec_texts", []))
+        return "\n".join(page_lines)
+
+
+def render_pdf_pages(file_path: Path, dpi: int, zoom: float | None) -> list[Any]:
+    import cv2
+    import fitz
+    import numpy as np
+
+    pages: list[Any] = []
+    with fitz.open(file_path) as doc:
+        print(f"[...] Обработка PDF: {file_path}")
+        for page_num in range(doc.page_count):
+            print(f" -> Страница {page_num + 1} из {doc.page_count}...")
+            if zoom is None:
+                pix = doc.load_page(page_num).get_pixmap(dpi=dpi, alpha=False)
+            else:
+                pix = doc.load_page(page_num).get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+            if pix.n == 3:
+                pages.append(cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR))
+            elif pix.n == 1:
+                pages.append(cv2.cvtColor(img_array, cv2.COLOR_GRAY2BGR))
+            else:
+                pages.append(cv2.cvtColor(img_array, cv2.COLOR_RGBA2BGR))
+    return pages
+
+
+def preprocess_image(img_bgr: Any, mode: str) -> Any:
+    import cv2
+
+    if mode == "none":
+        return img_bgr
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    if mode == "grayscale":
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    if mode == "binarize":
+        denoised = cv2.medianBlur(gray, 3)
+        binary = cv2.adaptiveThreshold(
+            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 11
+        )
+        return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+    raise ValueError(f"Unsupported preprocess mode: {mode}")
+
+
+def recognize_file(
+    file_path: Path,
+    processor: DirectPaddleOCRv6Processor,
+    dpi: int,
+    zoom: float | None,
+    preprocess: str,
+) -> str:
+    import cv2
+
+    ext = file_path.suffix.lower()
+    if ext == ".pdf":
+        page_outputs = []
+        for page_num, img_bgr in enumerate(render_pdf_pages(file_path, dpi, zoom), start=1):
+            page_text = processor.extract_text(preprocess_image(img_bgr, preprocess))
+            page_outputs.append(f"--- СТРАНИЦА {page_num} ---\n{page_text}")
+        return "\n\n".join(page_outputs)
+
+    if ext in IMAGE_SUFFIXES:
+        img = cv2.imread(str(file_path), cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"Не удалось прочитать изображение: {file_path}")
+        return processor.extract_text(preprocess_image(img, preprocess))
+
+    raise ValueError(f"Неподдерживаемый формат файла: {ext}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Direct PP-OCRv6 text extraction for PDF files and images")
+    parser.add_argument("input", nargs="?", default="test.pdf", help="PDF or image path. Default: test.pdf")
+    parser.add_argument("--output", default="ocr_result.txt", help="UTF-8 text output path. Default: ocr_result.txt")
+    parser.add_argument("--device", default="cpu", help="PaddleOCR device, e.g. cpu, gpu, gpu:0. Default: cpu")
+    parser.add_argument("--lang", default="ru", help="Recognition language. Default: ru for Russian/Cyrillic documents")
+    parser.add_argument("--cache-dir", default=None, help="Paddle cache directory. Default: C:/Temp on Windows, ./paddle_cache elsewhere")
+    parser.add_argument("--pdf-dpi", type=int, default=300, help="PDF render DPI. Default: 300 for scanned Russian documents")
+    parser.add_argument("--zoom", type=float, default=None, help="Optional PDF render zoom factor; overrides --pdf-dpi when set")
+    parser.add_argument("--preprocess", choices=("none", "grayscale", "binarize"), default="grayscale", help="Image preprocessing before OCR. Default: grayscale")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    input_path = Path(args.input).expanduser().resolve()
+    if not input_path.exists():
+        parser.error(f"input file not found: {input_path}")
+    if args.pdf_dpi <= 0:
+        parser.error("--pdf-dpi must be greater than zero")
+    if args.zoom is not None and args.zoom <= 0:
+        parser.error("--zoom must be greater than zero")
+
+    paddle_home, paddlex_home = configure_environment(Path(args.cache_dir) if args.cache_dir else None)
+    print(f"Cache: PADDLE_HOME={paddle_home}, PADDLE_PDX_CACHE_HOME={paddlex_home}")
+
+    processor = DirectPaddleOCRv6Processor(args.device, args.lang)
+    extracted_text = recognize_file(input_path, processor, args.pdf_dpi, args.zoom, args.preprocess)
+
+    print("\n=== РЕЗУЛЬТАТ РАСПОЗНАВАНИЯ (PP-OCRv6) ===")
+    print(extracted_text)
+
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(extracted_text, encoding="utf-8")
+    print(f"\n[Успешно] Текст сохранен в файл: {output_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
