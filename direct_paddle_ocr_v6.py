@@ -53,7 +53,14 @@ def configure_environment(cache_dir: Path | None) -> tuple[Path, Path]:
 class DirectPaddleOCRv6Processor:
     """Thin wrapper around PaddleOCR 3.x PP-OCRv6 text recognition."""
 
-    def __init__(self, device: str, lang: str) -> None:
+    def __init__(
+        self,
+        device: str,
+        lang: str,
+        enable_doc_orientation: bool,
+        enable_doc_unwarping: bool,
+        enable_textline_orientation: bool,
+    ) -> None:
         from paddleocr import PaddleOCR
 
         print(f"[...] Инициализация PP-OCRv6 ({device}, lang={lang})...")
@@ -61,9 +68,9 @@ class DirectPaddleOCRv6Processor:
             device=device,
             ocr_version="PP-OCRv6",
             lang=lang,
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
+            use_doc_orientation_classify=enable_doc_orientation,
+            use_doc_unwarping=enable_doc_unwarping,
+            use_textline_orientation=enable_textline_orientation,
         )
 
     def extract_text(self, img_bgr: Any) -> str:
@@ -122,12 +129,20 @@ def preprocess_image(img_bgr: Any, mode: str) -> Any:
     raise ValueError(f"Unsupported preprocess mode: {mode}")
 
 
+def save_debug_image(img_bgr: Any, output_dir: Path, stem: str) -> None:
+    import cv2
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(output_dir / f"{stem}.png"), img_bgr)
+
+
 def recognize_file(
     file_path: Path,
     processor: DirectPaddleOCRv6Processor,
     dpi: int,
     zoom: float | None,
     preprocess: str,
+    debug_images_dir: Path | None,
 ) -> str:
     import cv2
 
@@ -135,7 +150,10 @@ def recognize_file(
     if ext == ".pdf":
         page_outputs = []
         for page_num, img_bgr in enumerate(render_pdf_pages(file_path, dpi, zoom), start=1):
-            page_text = processor.extract_text(preprocess_image(img_bgr, preprocess))
+            processed_img = preprocess_image(img_bgr, preprocess)
+            if debug_images_dir is not None:
+                save_debug_image(processed_img, debug_images_dir, f"page_{page_num:04d}")
+            page_text = processor.extract_text(processed_img)
             page_outputs.append(f"--- СТРАНИЦА {page_num} ---\n{page_text}")
         return "\n\n".join(page_outputs)
 
@@ -143,7 +161,10 @@ def recognize_file(
         img = cv2.imread(str(file_path), cv2.IMREAD_COLOR)
         if img is None:
             raise RuntimeError(f"Не удалось прочитать изображение: {file_path}")
-        return processor.extract_text(preprocess_image(img, preprocess))
+        processed_img = preprocess_image(img, preprocess)
+        if debug_images_dir is not None:
+            save_debug_image(processed_img, debug_images_dir, file_path.stem)
+        return processor.extract_text(processed_img)
 
     raise ValueError(f"Неподдерживаемый формат файла: {ext}")
 
@@ -158,6 +179,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pdf-dpi", type=int, default=300, help="PDF render DPI. Default: 300 for scanned Russian documents")
     parser.add_argument("--zoom", type=float, default=None, help="Optional PDF render zoom factor; overrides --pdf-dpi when set")
     parser.add_argument("--preprocess", choices=("none", "grayscale", "binarize"), default="grayscale", help="Image preprocessing before OCR. Default: grayscale")
+    parser.add_argument("--enable-doc-orientation", action="store_true", help="Enable document orientation classification before OCR")
+    parser.add_argument("--enable-doc-unwarping", action="store_true", help="Enable document unwarping before OCR")
+    parser.add_argument("--enable-textline-orientation", action="store_true", help="Enable text line orientation classification before OCR")
+    parser.add_argument("--debug-images-dir", default=None, help="Optional directory for rendered/preprocessed PNG images")
+    parser.add_argument("--no-print-result", action="store_true", help="Do not print recognized text to stdout; only save --output")
     return parser
 
 
@@ -175,11 +201,21 @@ def main() -> int:
     paddle_home, paddlex_home = configure_environment(Path(args.cache_dir) if args.cache_dir else None)
     print(f"Cache: PADDLE_HOME={paddle_home}, PADDLE_PDX_CACHE_HOME={paddlex_home}")
 
-    processor = DirectPaddleOCRv6Processor(args.device, args.lang)
-    extracted_text = recognize_file(input_path, processor, args.pdf_dpi, args.zoom, args.preprocess)
+    processor = DirectPaddleOCRv6Processor(
+        args.device,
+        args.lang,
+        args.enable_doc_orientation,
+        args.enable_doc_unwarping,
+        args.enable_textline_orientation,
+    )
+    debug_images_dir = Path(args.debug_images_dir) if args.debug_images_dir else None
+    extracted_text = recognize_file(
+        input_path, processor, args.pdf_dpi, args.zoom, args.preprocess, debug_images_dir
+    )
 
-    print("\n=== РЕЗУЛЬТАТ РАСПОЗНАВАНИЯ (PP-OCRv6) ===")
-    print(extracted_text)
+    if not args.no_print_result:
+        print("\n=== РЕЗУЛЬТАТ РАСПОЗНАВАНИЯ (PP-OCRv6) ===")
+        print(extracted_text)
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
